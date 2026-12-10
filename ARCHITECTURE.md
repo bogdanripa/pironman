@@ -188,6 +188,22 @@ to list containers by app name, state and restart policy.
 
 ### 4a. How traffic reaches the box — two paths, not one
 
+> **Superseded for custom domains as of 2026-12-10** (verified two ways): every
+> custom-domain row in the access log since `2026-12-07T21:01Z` — `gepetel.com`
+> 3,581, `mustered.dev` 4,768 — carries the tunnel gateway `fddf:6e69:23a7::1` or
+> `web`, and **zero** rows of any host carry a Cloudflare-range `ClientHost`;
+> meanwhile the IPv4 `DNAT` on `:80`/`:443` is live (1,875/1,773 packets since
+> boot) and *does* preserve source — scanners hitting the bare public IP show
+> their own addresses. So custom domains now reach the box **through the
+> tunnel**, not the port-forward. The tunnel runs in token mode, so its
+> public-hostname list lives in the Cloudflare dashboard and cannot be read from
+> the box; when it changed is unknown. Consequences: a custom domain is **no
+> longer an independent second route** for an outage check (it shares the
+> tunnel), and the gateway key below now covers custom domains too. The public
+> IPv4 is now **`5.12.127.86`** (`api.ipify.org` from the box, and the bare-IP
+> `Host:` of the scanners), not `5.12.126.43`. The text below is the 2026-09
+> state, kept for the measurements.
+
 **The box has no public address.** `wlan0` is `192.168.86.250/24` behind a home
 router and its only global IPv6 is a ULA (`fdf1:…`); the public `5.12.126.43` is
 the router's, and is what the box reports as its own egress IP. So nothing
