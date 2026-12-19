@@ -231,28 +231,72 @@ async def ensure_readonly(name: str, engine: str,
     this tool writable; the transaction setting would not save it.
 
     Idempotent: re-applies grants every time, which is what picks up tables
-    created since the role was made. ALTER DEFAULT PRIVILEGES covers what the
+    created since the role was made. The password is set only when the role is
+    created or no password is passed in (see `_ensure_readonly`). ALTER DEFAULT PRIVILEGES covers what the
     app's own user creates from here on; the blanket GRANT covers what already
     exists and anything created by another owner.
     """
+    # Serialised per database. Two calls for one app arriving together (an
+    # agent firing queries in parallel) used to run these statements at the
+    # same moment, and PostgreSQL refuses a second concurrent update of one
+    # catalog row (pg_authid for ALTER ROLE, pg_namespace's ACL for GRANT
+    # USAGE) with `tuple concurrently updated` — seen twice in a day on
+    # `pistio`, 2026-12-18. An in-process lock is enough because the api runs
+    # ONE uvicorn process (the Dockerfile CMD passes no `--workers`); add
+    # workers and this needs to become a database advisory lock.
+    async with _ro_locks.setdefault(name, asyncio.Lock()):
+        return await _ensure_readonly(name, engine, password)
+
+
+_ro_locks: dict[str, asyncio.Lock] = {}
+
+_CONCURRENT = "tuple concurrently updated"
+
+
+async def _as_superuser_retrying(engine: str, sql: str,
+                                 database: str | None = None) -> str:
+    """The lock covers this process; a hand-run grant or a provisioning path
+    can still collide with it. Every statement batched here is idempotent, so
+    one retry after a short pause is safe."""
+    try:
+        return await _as_superuser(engine, sql, database=database)
+    except ProvisionError as e:
+        if _CONCURRENT not in str(e):
+            raise
+        await asyncio.sleep(0.2)
+        return await _as_superuser(engine, sql, database=database)
+
+
+async def _ensure_readonly(name: str, engine: str,
+                           password: str | None) -> str:
+    # The password is set only when there is no stored one — i.e. the role is
+    # new to the registry — or when the role itself is being created. It used
+    # to be re-set on every call, which (a) was one of the two statements that
+    # collided, and (b) put the password in plain text in the postgres log
+    # every time any statement in that batch failed, because postgres logs the
+    # failing STATEMENT. A stored password that has drifted from the role is
+    # healed by the caller (query.py) passing None after an auth failure.
+    reset = password is None
     password = password or secrets.token_hex(24)
     ro = ro_user(name)
     if engine == "postgres":
         # Role first, in the maintenance database; grants second, inside the
         # app's own database, because that is where the schema lives.
-        await _as_superuser("postgres", f"""
+        set_password = (f"""ALTER ROLE "{ro}" WITH PASSWORD '{password}';"""
+                        if reset else "")
+        await _as_superuser_retrying("postgres", f"""
             DO $$
             BEGIN
               IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{ro}') THEN
-                CREATE ROLE "{ro}" LOGIN;
+                CREATE ROLE "{ro}" LOGIN PASSWORD '{password}';
               END IF;
             END $$;
-            ALTER ROLE "{ro}" WITH PASSWORD '{password}'
-              NOSUPERUSER NOCREATEDB NOCREATEROLE;
+            {set_password}
+            ALTER ROLE "{ro}" WITH NOSUPERUSER NOCREATEDB NOCREATEROLE;
             ALTER ROLE "{ro}" SET default_transaction_read_only = on;
             GRANT CONNECT ON DATABASE "{name}" TO "{ro}";
         """)
-        await _as_superuser("postgres", f"""
+        await _as_superuser_retrying("postgres", f"""
             GRANT USAGE ON SCHEMA public TO "{ro}";
             GRANT SELECT ON ALL TABLES IN SCHEMA public TO "{ro}";
             ALTER DEFAULT PRIVILEGES FOR ROLE "{name}" IN SCHEMA public
@@ -260,11 +304,12 @@ async def ensure_readonly(name: str, engine: str,
         """, database=name)
     else:
         # Mongo's built-in `read` role is exactly this, scoped to one database.
-        await _as_superuser("mongo", f"""
+        # Same rule as postgres: the password only on create or on a reset.
+        pwd = f"pwd: {password!r}, " if reset else ""
+        await _as_superuser_retrying("mongo", f"""
             db = db.getSiblingDB({name!r});
             if (db.getUser({ro!r})) {{
-              db.updateUser({ro!r}, {{pwd: {password!r},
-                                      roles: [{{role: 'read', db: {name!r}}}]}});
+              db.updateUser({ro!r}, {{{pwd}roles: [{{role: 'read', db: {name!r}}}]}});
             }} else {{
               db.createUser({{user: {ro!r}, pwd: {password!r},
                               roles: [{{role: 'read', db: {name!r}}}]}});
