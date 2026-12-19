@@ -162,6 +162,21 @@ async def read_query(app_id: str, body: ReadQuery):
             row["db_engine"], row["db_name"],
             provision.ro_user(row["db_name"]), password,
             body.query, body.timeout)
+        # ensure_readonly no longer re-sets a stored password on every call,
+        # so a role whose password has drifted from the registry (re-created
+        # by hand, restored from a dump) would refuse every query for ever.
+        # Heal it once: reset the password, store it, run the query again.
+        if _auth_failed(out):
+            password = await provision.ensure_readonly(
+                row["db_name"], row["db_engine"], None)
+            async with pool().acquire() as c:
+                await c.execute(
+                    "UPDATE apps SET db_ro_password = $1 WHERE id = $2",
+                    password, app_id)
+            out = await provision.run_script(
+                row["db_engine"], row["db_name"],
+                provision.ro_user(row["db_name"]), password,
+                body.query, body.timeout)
     except provision.ProvisionError as e:
         raise HTTPException(400, str(e))
     return {"output": out, "ran_as": provision.ro_user(row["db_name"]),
@@ -169,3 +184,15 @@ async def read_query(app_id: str, body: ReadQuery):
                     "read-only transaction. A write error here is the database "
                     "refusing, not a bug — use db_run_script if something must "
                     "actually be written."}
+
+
+def _auth_failed(out: str) -> bool:
+    """The login itself was refused — psql: `psql: error: … FATAL:  password
+    authentication failed for user …`; mongosh: `MongoServerError:
+    Authentication failed.` Matched at the START of the output only, so a
+    query whose result rows happen to contain the phrase does not trigger a
+    password reset."""
+    head = out.lstrip()[:300]
+    return ((head.startswith("psql: error:")
+             and "password authentication failed" in head)
+            or head.startswith("MongoServerError: Authentication failed"))
