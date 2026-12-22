@@ -188,21 +188,26 @@ to list containers by app name, state and restart policy.
 
 ### 4a. How traffic reaches the box — two paths, not one
 
-> **Superseded for custom domains as of 2026-12-10** (verified two ways): every
-> custom-domain row in the access log since `2026-12-07T21:01Z` — `gepetel.com`
-> 3,581, `mustered.dev` 4,768 — carries the tunnel gateway `fddf:6e69:23a7::1` or
-> `web`, and **zero** rows of any host carry a Cloudflare-range `ClientHost`;
-> meanwhile the IPv4 `DNAT` on `:80`/`:443` is live (1,875/1,773 packets since
-> boot) and *does* preserve source — scanners hitting the bare public IP show
-> their own addresses. So custom domains now reach the box **through the
-> tunnel**, not the port-forward. The tunnel runs in token mode, so its
-> public-hostname list lives in the Cloudflare dashboard and cannot be read from
-> the box; when it changed is unknown. Consequences: a custom domain is **no
-> longer an independent second route** for an outage check (it shares the
-> tunnel), and the gateway key below now covers custom domains too. The public
-> IPv4 is now **`5.12.127.86`** (`api.ipify.org` from the box, and the bare-IP
-> `Host:` of the scanners), not `5.12.126.43`. The text below is the 2026-09
-> state, kept for the measurements.
+> **Which path a custom domain takes is per domain, set in Cloudflare — measure
+> it.** Over 23h of access log on 2026-12-21/22, `gepetel.com` (1,255) and
+> `mustered.dev` (473) client legs all carried the tunnel gateway
+> `fddf:6e69:23a7::1`, while `pistioapp.com` + `www` (4,722) all carried a public
+> address (Cloudflare edge: `162.158.…`, `104.2x.…`) and none the gateway, i.e.
+> the IPv4 `DNAT`, which preserves source. In 2026-09 `gepetel.com` was on the
+> port-forward; by 2026-12-10 it was on the tunnel. The tunnel runs in token
+> mode, so its hostname list cannot be read from the box. Consequences: the
+> independent second route for an outage check is a domain **currently** on the
+> port-forward (`pistioapp.com`, not `gepetel.com`), and the gateway key below
+> misses that domain's client legs.
+>
+> **The public IPv4 is dynamic**: `5.12.126.43` (2026-09), `5.12.127.86`
+> (2026-12-10), `5.12.125.23` (2026-12-22). Read it with `curl api.ipify.org` on
+> the box. A port-forwarded domain is only up while its DNS record follows that
+> address. `ripa-setrarului.go.ro` does follow it (it matched the first and the
+> last of those; `go.ro` is served by the ISP's nameservers, `ns5.rcs-rds.ro`).
+> Whether `pistioapp.com`'s proxied record points at that name or at a literal IP
+> is not visible from outside Cloudflare. The text below is the 2026-09 state,
+> kept for the measurements.
 
 **The box has no public address.** `wlan0` is `192.168.86.250/24` behind a home
 router and its only global IPv6 is a ULA (`fdf1:…`); the public `5.12.126.43` is
@@ -1987,9 +1992,9 @@ flows through: the Traefik access log** — nothing is installed per app.
     platform-wide catastrophe. Filter on `-coolify.bogdanripa.com` in the
     `RequestHost`; the discriminator for what you dropped is
     `RouterName == catchall@file` with `ServiceName` absent.
-  - **A third shape looks like an app and is not: a real hostname someone else
-    pointed at this box.** `ripa-setrarului.go.ro` resolves to `5.12.126.43` —
-    the Pi's own public IP — and drew **286** `catchall@file` `503`s on
+  - **A third shape looks like an app and is not: a real hostname for this
+    box's address that no app owns.** `ripa-setrarului.go.ro` is a name in the
+    ISP's `go.ro` zone that follows the Pi's changing public IP (§4a) — and drew **286** `catchall@file` `503`s on
     2026-09-07, 20% of that day's 1,418 non-app 5xx, almost all from one scanner
     (`/wp-login.php`, `/.git/config`, `/wp-admin/`). It is not an app whose route
     broke, confirmed two ways: no `applications` or `service_applications` row in
