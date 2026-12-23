@@ -466,6 +466,14 @@ def _is_gateway_error(r: httpx.Response) -> bool:
 #
 #     Internal Server Error
 #
+# The 500 is a server with an empty URL: a deploy's container is on the Docker
+# provider's list before it has an IP, so nothing was dialled.
+#
+# This is the shape on an app that does NOT sleep. The Sablier middleware wraps
+# the response and re-enables Go's content sniffing, so the same error from an
+# enrolled app arrives as `text/plain; charset=utf-8` and does not match here.
+# That is fine: the wake loop and _wake_window cover those, by status alone.
+#
 # The missing Content-Type is the tell. FastAPI/Starlette, Express and Go's
 # http.Error can all send that same body, and every one of them labels it. An
 # app can still produce these exact bytes (a bare Node `res.end(...)`), so this

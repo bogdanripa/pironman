@@ -2271,6 +2271,12 @@ symptom and the platform's own status agreed with it.
   only `Date`, `Content-Length` and (from the gzip middleware, when the caller
   accepts compression) `Vary: Accept-Encoding` — and **no `Content-Type`**, which
   every common framework sends. `_is_proxys_own` (`web/server.py`) keys on that.
+  It holds only for an app that does not sleep: the Sablier middleware wraps the
+  response and brings `Content-Type: text/plain; charset=utf-8` back (seen live
+  on `bt-gateway`, 2026-12-23), so do not test the shape on a sleeping app.
+  The `500` itself is a server with an **empty URL** — with
+  `allowEmptyServices=true` a container that has no IP yet still yields one —
+  and `url: ""` in a file provider reproduces it exactly, `OriginStatus 0` too.
   A bare Node `res.end("Internal Server Error")` is byte-identical, so a match is
   strong evidence, not proof: only idempotent methods are re-sent on it. **A
   `POST` caught in a deploy therefore still gets Traefik's error**, on purpose.
