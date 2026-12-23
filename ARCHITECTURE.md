@@ -898,10 +898,14 @@ nothing measured. Any HTTP response means the edge reached the app, so 401/403/
 404 pass; only 502/503/504 and transport failures count as unreachable, which is
 precisely what both produced (pironman-web's "backend has no route" is a 503).
 
-**It also probes internal apps, which can never pass** (PIR-87). `rag` has no
-router by design (§6b), so its public name answers `catchall` `503` every day at
-~09:00Z and `alert_state.alerted_unreachable` stays true for it. That pair of
-`python-httpx` `503`s is this probe, not an outside caller.
+**Internal apps are excluded** (PIR-87). An internal app has no router by design
+(§6b), so its public name can only answer `catchall`'s `503`: probing `rag` sent
+one false "NOT serving" alert, latched `alert_state.alerted_unreachable` for
+good, and added a pair of `python-httpx` `503`s to the traffic numbers daily at
+~09:00Z. `check_once` skips the fetch when `apps.internal` is true and clears any
+old latch without a "serving again" message, since nothing recovered. Nothing
+probes an internal app over the internal network; the container checks are its
+only cover.
 
 Three details that are load-bearing:
 

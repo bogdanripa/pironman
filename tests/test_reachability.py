@@ -25,7 +25,7 @@ for k in ("COOLIFY_TOKEN", "COOLIFY_PROJECT", "COOLIFY_SERVER",
     os.environ.setdefault(k, "x")
 os.environ.setdefault("PAAS_DB_HOST", "localhost")
 
-from app import probe  # noqa: E402
+from app import alerts, probe  # noqa: E402
 
 FAILURES = []
 
@@ -36,6 +36,81 @@ def check(label, got, want):
     else:
         print(f"  FAIL {label}: expected {want!r}, got {got!r}")
         FAILURES.append(label)
+
+
+def run_check_once(apps, state):
+    """One real alerts.check_once tick with everything outside it faked.
+
+    -> (urls probed, messages sent, {app_id: alerted_unreachable written})
+
+    The apps query returns only the columns it SELECTs, so dropping `internal`
+    from it fails here rather than on the box.
+    """
+    probed, sent, latches = [], [], {}
+
+    class Conn:
+        async def fetch(self, sql, *a):
+            if "FROM apps" in sql:
+                cols = [c.strip() for c in
+                        sql.split("SELECT", 1)[1].split("FROM", 1)[0].split(",")]
+                return [{c: app[c] for c in cols} for app in apps]
+            return state if "FROM alert_state" in sql else []
+
+        async def execute(self, sql, *a):
+            if "__traefik__" not in sql:
+                latches[a[0]] = a[7]
+
+    class Acquire:
+        async def __aenter__(self): return Conn()
+        async def __aexit__(self, *a): return False
+
+    async def fake_probe(url, client=None):
+        probed.append(url)
+        return False, 503
+
+    async def fake_send(msg):
+        sent.append(msg)
+        return True
+
+    async def containers():
+        return {a["coolify_uuid"]: {"state": "running", "since": None} for a in apps}
+
+    async def loaded(docker, proxy="coolify-proxy"):
+        return True
+
+    fakes = [
+        (alerts, "pool", lambda: type("P", (), {"acquire": lambda s: Acquire()})()),
+        (alerts, "TRAEFIK_API_URL", ""),
+        (alerts.notify, "configured", lambda: True),
+        (alerts.notify, "send", fake_send),
+        (alerts.stats, "_container_stats", containers),
+        (alerts.stats, "_lifecycle", containers),
+        (probe, "plugin_loaded", loaded),
+        (probe, "probe", fake_probe),
+        # Always this app's hour, so the test does not depend on the clock.
+        (probe, "due_for_probe", lambda aid, now, probed_on: True),
+    ]
+    saved = [(o, n, getattr(o, n)) for o, n, _ in fakes]
+    try:
+        for o, n, v in fakes:
+            setattr(o, n, v)
+        asyncio.run(alerts.check_once())
+    finally:
+        for o, n, v in saved:
+            setattr(o, n, v)
+    return probed, sent, latches
+
+
+def app_row(aid, internal):
+    return {"id": aid, "coolify_uuid": f"uuid-{aid}", "sleep_when_idle": False,
+            "sablier_enrolled": False, "internal": internal}
+
+
+def state_row(aid, unreachable):
+    return {"app_id": aid, "fail_count": 0, "alerted_down": False,
+            "alerted_stuck": False, "missing_count": 0, "alerted_missing": False,
+            "probed_on": None, "alerted_unreachable": unreachable,
+            "err_day": None, "err_server": 0, "healed_at": None}
 
 
 def main() -> None:
@@ -110,6 +185,17 @@ def main() -> None:
 
     msgs, _ = probe.reachability_decision("smartbill-mcp", False, None, "u", {})
     check("a timeout reads as 'no response'", "no response" in msgs[0], True)
+
+    print("\ninternal apps (rag: no router by design, so its public URL is always 503)")
+    probed, sent, latches = run_check_once(
+        [app_row("rag", True), app_row("snake", False)],
+        [state_row("rag", True), state_row("snake", False)])
+    check("only the public app is probed", probed, [alerts.app_url("snake")])
+    check("the internal app's old latch is cleared", latches["rag"], False)
+    check("... without a message", [m for m in sent if "rag" in m], [])
+    check("the public app still alerts and latches",
+          (len(sent), "NOT serving" in sent[0] if sent else None, latches["snake"]),
+          (1, True, True))
 
     print("\nretry (a daily check must not page on one dropped connection)")
 

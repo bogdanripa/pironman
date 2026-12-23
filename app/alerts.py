@@ -114,7 +114,8 @@ async def check_once() -> dict:
         # forever. Their traffic is served by the shared static host, which is
         # itself an app and is monitored like any other.
         apps = await conn.fetch(
-            "SELECT id, coolify_uuid, sleep_when_idle, sablier_enrolled FROM apps "
+            "SELECT id, coolify_uuid, sleep_when_idle, sablier_enrolled, internal "
+            "FROM apps "
             "WHERE coolify_uuid IS NOT NULL ORDER BY id")
         perf = await conn.fetch(
             "SELECT app_id, err_server FROM analytics_perf WHERE day = CURRENT_DATE")
@@ -277,9 +278,17 @@ async def check_once() -> dict:
             # when Traefik is already known to be broken, because the answer is
             # a foregone conclusion and waking every app to confirm it would turn
             # one fault into a dozen notifications.
+            #
+            # Never for an internal app: it has no router by design, so its
+            # public name can only answer catchall's 503 — a false alert, then a
+            # latch no probe could ever clear. The latch is dropped in silence,
+            # because nothing recovered. Such an app is covered by the
+            # container checks above.
             probed_on = prev.get("probed_on") if prev else None
             alerted_unreachable = bool(prev.get("alerted_unreachable")) if prev else False
-            if (prev is not None and not traefik_known_broken
+            if app["internal"]:
+                alerted_unreachable = False
+            elif (prev is not None and not traefik_known_broken
                     and probe.due_for_probe(aid, now, probed_on)):
                 serving, status = await probe.probe(app_url(aid))
                 probe_msgs, alerted_unreachable = probe.reachability_decision(
