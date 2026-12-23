@@ -21,6 +21,43 @@ from .routers import (apps, crons, query, scaffold, env, refresh, ghsecrets,
 log = logging.getLogger("pironman")
 
 
+class RedactingFormatter(logging.Formatter):
+    """Keep the Telegram bot token out of whatever a handler writes.
+
+    Telegram requires the token in the URL path, and httpx logs every request's
+    full URL at INFO, so each alert wrote the token to this container's log.
+
+    This wraps a handler's formatter rather than being a Filter because the
+    formatted text is the only place everything is a string: httpx passes the
+    URL as an `httpx.URL` object in `args`, and an exception's text is rendered
+    from `exc_info` during formatting, after filters have run. It also has to
+    sit on the handler — a filter on a parent logger never sees records from
+    child loggers.
+    """
+
+    _TOKEN = re.compile(r"/bot\d+(?::|%3A)[\w-]+", re.IGNORECASE)
+
+    def __init__(self, inner: logging.Formatter | None):
+        super().__init__()
+        self._inner = inner or logging.Formatter()
+
+    def format(self, record: logging.LogRecord) -> str:
+        return self._TOKEN.sub("/bot<redacted>", self._inner.format(record))
+
+
+def _redact_handlers() -> None:
+    """Wrap the formatter of every handler this process writes logs through.
+
+    uvicorn's loggers do not propagate to the root, so their handlers need it
+    too: `uvicorn.error` prints tracebacks. uvicorn configures logging before it
+    imports this module, so they already exist here.
+    """
+    for name in (None, "uvicorn", "uvicorn.error", "uvicorn.access"):
+        for h in logging.getLogger(name).handlers:
+            if not isinstance(h.formatter, RedactingFormatter):
+                h.setFormatter(RedactingFormatter(h.formatter))
+
+
 def _configure_logging() -> None:
     """Give the root logger a handler and a level. Nothing here did before.
 
@@ -48,6 +85,7 @@ def _configure_logging() -> None:
 
 
 _configure_logging()
+_redact_handlers()
 
 
 def _swallow(what: str) -> None:
