@@ -429,9 +429,12 @@ something.
 The side effect: third-party loggers inherit the level, and `httpx` logs each
 request's **full URL** at INFO. Telegram's API carries the bot token in the URL
 path, so every alert wrote the token to the api log in plaintext (13 lines between
-2026-12-19 and 12-22, found 2026-12-23). `RedactKeyFilter` does not help: it is
-attached to `uvicorn.access` and matches only `key=`. Until PIR-86 is deployed,
-treat api log output as containing a credential and do not paste it anywhere.
+2026-12-19 and 12-22, found 2026-12-23). `RedactingFormatter` (`app/main.py`) now
+replaces it with `/bot<redacted>` in everything the root and uvicorn handlers
+write, tracebacks included; the httpx lines themselves stay, because audits read
+the Coolify ones. `RedactKeyFilter` is separate: it is attached to
+`uvicorn.access` and matches only `key=`. A new secret that travels in a URL
+needs its own pattern.
 
 **A recycle must outlive the container it recycles.** The two rules above both
 end in `apps_logs api`, and that reader has a blind spot: a Coolify deploy builds
