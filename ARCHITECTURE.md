@@ -188,26 +188,23 @@ to list containers by app name, state and restart policy.
 
 ### 4a. How traffic reaches the box — two paths, not one
 
-> **Which path a custom domain takes is per domain, set in Cloudflare — measure
-> it.** Over 23h of access log on 2026-12-21/22, `gepetel.com` (1,255) and
-> `mustered.dev` (473) client legs all carried the tunnel gateway
-> `fddf:6e69:23a7::1`, while `pistioapp.com` + `www` (4,722) all carried a public
-> address (Cloudflare edge: `162.158.…`, `104.2x.…`) and none the gateway, i.e.
-> the IPv4 `DNAT`, which preserves source. In 2026-09 `gepetel.com` was on the
-> port-forward; by 2026-12-10 it was on the tunnel. The tunnel runs in token
-> mode, so its hostname list cannot be read from the box. Consequences: the
-> independent second route for an outage check is a domain **currently** on the
-> port-forward (`pistioapp.com`, not `gepetel.com`), and the gateway key below
-> misses that domain's client legs.
+> **Which path a custom domain takes is per domain, set in Cloudflare, and can
+> change within a day — measure it.** `pistioapp.com` was on the port-forward
+> (every client leg from a public address) until 2026-12-22T17Z, when it switched
+> to the tunnel; from 18:00Z every one of its client legs carried the gateway
+> `fddf:6e69:23a7::1`. `gepetel.com` moved the same way between 2026-09 and
+> 2026-12-10, and `mustered.dev` is on the tunnel too. So as of 2026-12-23 **no
+> custom domain is known to use the port-forward, and an outage check has no
+> independent second route**: every hostname failing together does not separate a
+> dead tunnel from a dead box. The tunnel runs in token mode, so its hostname list
+> cannot be read from the box; the `ClientHost` split is the only evidence.
 >
 > **The public IPv4 is dynamic**: `5.12.126.43` (2026-09), `5.12.127.86`
 > (2026-12-10), `5.12.125.23` (2026-12-22). Read it with `curl api.ipify.org` on
 > the box. A port-forwarded domain is only up while its DNS record follows that
 > address. `ripa-setrarului.go.ro` does follow it (it matched the first and the
 > last of those; `go.ro` is served by the ISP's nameservers, `ns5.rcs-rds.ro`).
-> Whether `pistioapp.com`'s proxied record points at that name or at a literal IP
-> is not visible from outside Cloudflare. The text below is the 2026-09 state,
-> kept for the measurements.
+> The text below is the 2026-09 state, kept for the measurements.
 
 **The box has no public address.** `wlan0` is `192.168.86.250/24` behind a home
 router and its only global IPv6 is a ULA (`fdf1:…`); the public `5.12.126.43` is
@@ -422,31 +419,19 @@ uvicorn captures, so `apps_logs api` shows it — and the healthcheck's own
 successful access-log lines are filtered out, or the 10-second cadence would push
 that traceback out of `--tail` within about two minutes.
 
-**Only WARNING and above survive — nothing configures logging.** There is no
-`basicConfig`, `dictConfig` or `setLevel` anywhere in `app/` or the Dockerfile,
-and uvicorn's default config configures only the `uvicorn*` loggers: the root
-logger keeps level WARNING with **no handlers**, and `main.py` only attaches
-filters to `uvicorn.access`. What reaches stderr does so through Python's
-`lastResort` handler, whose own level is WARNING. That is enough for the two
-rules above — `_swallow` logs at `exception` (ERROR) and the analytics stalls at
-`warning` — so both were built on the half that works. The half that does not:
-**every `_log.info(...)` in the control plane is discarded**, including the
-analytics pass's `analytics: counted %d lines, cursor now %s`. Verified
-2026-09-03 inside the running container (`app.analytics` effective level
-`WARNING`, root handlers `[]`, an INFO emitting nothing while a WARNING printed)
-and against the log itself: the ingest had completed every ~120s for two days
-with traffic to count, and that line appears **0 times** in any of the
-container's json-log files.
+**INFO is on, for every library too.** `_configure_logging()` (`app/main.py`,
+2026-09-24) gives the root logger a handler at INFO; `PAAS_LOG_LEVEL` overrides
+it. Before that every INFO line was discarded, so `analytics: counted N lines`
+never printed. Now its absence is evidence again, though `task_heartbeat`
+(`platform_tasks_health`) stays the first place to ask whether a loop achieved
+something.
 
-The consequence is worth stating plainly, because it inverts how the logs read.
-The control plane logs **by exception**: silence is its healthy state *and* its
-broken state. Nothing here ever confirms that a loop achieved something — that
-belongs to `task_heartbeat` (`platform_tasks_health`) and to the rollups, which
-is where to look, and it is why "the api log is quiet" is never evidence of
-health. It also means a failure mode whose only tell is an INFO line is
-invisible: the analytics `--tail` truncation is exactly that (§10), since its
-truncation diagnostics live in the `else` of `if seen:` and an overrunning pass
-takes the `if`.
+The side effect: third-party loggers inherit the level, and `httpx` logs each
+request's **full URL** at INFO. Telegram's API carries the bot token in the URL
+path, so every alert wrote the token to the api log in plaintext (13 lines between
+2026-12-19 and 12-22, found 2026-12-23). `RedactKeyFilter` does not help: it is
+attached to `uvicorn.access` and matches only `key=`. Until PIR-86 is deployed,
+treat api log output as containing a credential and do not paste it anywhere.
 
 **A recycle must outlive the container it recycles.** The two rules above both
 end in `apps_logs api`, and that reader has a blind spot: a Coolify deploy builds
@@ -912,6 +897,11 @@ not come back — the one thing both outages had in common and the one thing
 nothing measured. Any HTTP response means the edge reached the app, so 401/403/
 404 pass; only 502/503/504 and transport failures count as unreachable, which is
 precisely what both produced (pironman-web's "backend has no route" is a 503).
+
+**It also probes internal apps, which can never pass** (PIR-87). `rag` has no
+router by design (§6b), so its public name answers `catchall` `503` every day at
+~09:00Z and `alert_state.alerted_unreachable` stays true for it. That pair of
+`python-httpx` `503`s is this probe, not an outside caller.
 
 Three details that are load-bearing:
 
@@ -2271,6 +2261,21 @@ symptom and the platform's own status agreed with it.
   that rule the window keeps itself open: an app answering real `500`s every few
   seconds never leaves it after one wake, and every `500` is re-sent for the
   whole budget, `POST`s included.
+- **An always-on fronted app returns errors during its own deploy, and none of
+  them are the app's** (open, PIR-88). On 2026-12-22/23 `pistio` had 17
+  backend-router 5xx — `500` in ~0ms, `504` after 30s, a few `502` — every one
+  with `OriginStatus 0` and every one between the start and finish of a `pistio`
+  row in `application_deployment_queues`. The wake window above does not cover
+  them: it never opens for an app that does not sleep. **Signature:**
+  `OriginStatus 0` on an `http-0-*` router of an app with `sleep_when_idle =
+  false`; check the deploy table before blaming the app.
+- **`wake <id>: FAILED` for an always-on app means the app answered 502 itself, or
+  was mid-deploy** (open, PIR-88). The static host asks Sablier to wake any app
+  that returns 502/503/504; an unenrolled app has no group, so the wake fails and
+  the caller gets our `backend is not running and could not be started` in place
+  of the app's real response. `gepetel`, 2026-12-22T21:34Z: 12 such lines, all with
+  `OriginStatus 502` — it was up throughout. Sablier logs a matching `Group not
+  found` for each; that is this, not drift.
 - **Stopped and deleted are different states, and the platform must never conflate
   them** — a slept container wakes, a deleted one can only be redeployed. Anything
   that answers "is this app OK" by looking at `docker ps` sees the same thing for
@@ -2441,7 +2446,11 @@ symptom and the platform's own status agreed with it.
   outage gap (Aug 28 07:38 → Aug 31 09:00) read `.log.1` correctly. So
   rotation-crossing works in general and only `since` values at or after that
   gap broke; **the mechanism is unproven**. Docker 29.6.2, driver `json-file`,
-  `max-size 10m max-file 3`. Two smaller traps in the same flag: a bare
+  `max-size 10m max-file 3` — so **the log is capped at 30 MB, not at a time**: on
+  2026-12-23 that held only 16.5h (24,475 lines, 15,197 of them `pistioapp.com`),
+  and a "24h" count from it silently missed the first 7.5h. Compare the oldest
+  line's time with the window, and cover the rest from `analytics_perf`, which is
+  per day and survives rotation. Two smaller traps in the same flag: a bare
   timestamp is interpreted in the **host's local time** (UTC+3 here —
   `--since 2026-08-26T00:00:00` first returned `2026-08-25T21:00:01Z`), and
   nothing in the output says lines were dropped — a truncated log reads exactly
