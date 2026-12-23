@@ -56,6 +56,7 @@ marker, wakes the app through Sablier's API and retries. The caller waits a few
 seconds; nothing shows an interstitial.
 """
 import asyncio
+import enum
 import http
 import json
 import logging
@@ -289,8 +290,12 @@ async def _send(request: Request, aid: str):
                                content=await request.body())
     try:
         return client, await client.send(req, stream=True)
-    except httpx.HTTPError:
+    except httpx.HTTPError as e:
         await client.aclose()
+        # Never connected means never sent; anything later may have reached the
+        # app. Only _proxy_always_on's rule about re-sending reads this.
+        if not isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+            request.state.may_have_arrived = True
         return None
 
 
@@ -345,6 +350,9 @@ def _stream(client: httpx.AsyncClient, r: httpx.Response) -> StreamingResponse:
 
     async def body():
         try:
+            if r.is_stream_consumed:      # _is_proxys_own had to read it
+                yield r.content
+                return
             async for chunk in r.aiter_raw():
                 yield chunk
         finally:
@@ -365,7 +373,13 @@ def _stream(client: httpx.AsyncClient, r: httpx.Response) -> StreamingResponse:
     return response
 
 
-async def _wake(aid: str) -> bool:
+class _Wake(enum.Enum):
+    READY = "ready"
+    FAILED = "failed"              # a real group did not start, or no Sablier
+    NOT_ENROLLED = "not enrolled"  # no such group: the app does not sleep
+
+
+async def _wake(aid: str) -> _Wake:
     """Ask Sablier to start the app and block until it is ready.
 
     This is the piece Traefik cannot do for us: its Docker provider only sees
@@ -377,6 +391,13 @@ async def _wake(aid: str) -> bool:
     `sablier.group=<app-id>` (a stable id), while its actual name is the Coolify
     uuid plus a deploy timestamp and changes every release. `names=` is tried as a
     fallback only in case a container was enrolled by name by hand.
+
+    **A 404 for the group is an answer, not a failure**: Sablier has nothing by
+    that name, so the app is always-on and there is nothing to wake. It answers
+    `404 Group not found` for that and a 5xx when a group it does have will not
+    start (read off the box, Sablier 1.15.0). The name fallback is skipped then:
+    `names=<app-id>` made Sablier register, fail to start and later fail to
+    expire an instance that never existed, on every 502 of an always-on app.
     """
     base = {"session_duration": SABLIER_SESSION_DURATION,
             "timeout": f"{int(WAKE_TIMEOUT)}s"}
@@ -386,10 +407,12 @@ async def _wake(aid: str) -> bool:
                 r = await c.get(f"{SABLIER_URL}/api/strategies/blocking",
                                 params={key: aid, **base})
                 if r.status_code == 200:
-                    return True
+                    return _Wake.READY
+                if key == "group" and r.status_code == 404:
+                    return _Wake.NOT_ENROLLED
     except httpx.HTTPError:
-        return False
-    return False
+        return _Wake.FAILED
+    return _Wake.FAILED
 
 
 def _is_down(r: httpx.Response) -> bool:
@@ -420,13 +443,77 @@ def _is_gateway_error(r: httpx.Response) -> bool:
     every one of them.
 
     Deliberately excludes anything carrying DOWN_HEADER, which _is_down already
-    owns. A response the app itself generated with one of these codes is
-    retried too and that is accepted: 502/503/504 all mean the request was not
-    fulfilled, so re-sending cannot double-apply it, and if the app really is
-    broken its own error still reaches the caller — see the final send in
-    _proxy, which passes through whatever comes back once the budget is spent.
+    owns. A response the app itself generated with one of these codes matches
+    too. For an app that sleeps it is retried like the rest, whatever the
+    method, and its own error still reaches the caller — see the final send in
+    _proxy_wake, which passes through whatever comes back once the budget is
+    spent. That re-send is NOT free of risk: a 502 also means "the connection
+    broke mid-request", so a POST may be applied twice. For an app that does not
+    sleep, _proxy_always_on is stricter.
     """
     return r.status_code in _GATEWAY_ERRORS and DOWN_HEADER not in r.headers
+
+
+# What Traefik writes when IT fails a request it had a router for: the bare
+# status text, and no header but Date and Content-Length — plus `Vary:
+# Accept-Encoding` when the caller accepts compression, which the gzip
+# middleware on every backend router adds (so: for every browser). Captured from
+# the v3.6.25 binary, the version on the box:
+#
+#     HTTP/1.1 500 Internal Server Error
+#     Date: Wed, 23 Dec 2026 01:30:27 GMT
+#     Content-Length: 21
+#
+#     Internal Server Error
+#
+# The 500 is a server with an empty URL: a deploy's container is on the Docker
+# provider's list before it has an IP, so nothing was dialled.
+#
+# This is the shape on an app that does NOT sleep. The Sablier middleware wraps
+# the response and re-enables Go's content sniffing, so the same error from an
+# enrolled app arrives as `text/plain; charset=utf-8` and does not match here.
+# That is fine: the wake loop and _wake_window cover those, by status alone.
+#
+# The missing Content-Type is the tell. FastAPI/Starlette, Express and Go's
+# http.Error can all send that same body, and every one of them labels it. An
+# app can still produce these exact bytes (a bare Node `res.end(...)`), so this
+# is strong evidence and not proof — which is why a match never licenses
+# re-sending a request that is not idempotent.
+_PROXY_ERRORS = {500: b"Internal Server Error", 502: b"Bad Gateway",
+                 504: b"Gateway Timeout"}
+_PROXY_ERROR_HEADERS = frozenset({"date", "content-length"})
+# RFC 9110 9.2.2. Everything else may be applied twice if sent twice.
+_IDEMPOTENT = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+
+def _proxy_error_shape(status: int, headers) -> bool:
+    text = _PROXY_ERRORS.get(status)
+    return text is not None \
+        and _only_proxy_headers(headers) \
+        and any(k.lower() == "content-length" and v == str(len(text))
+                for k, v in headers)
+
+
+def _only_proxy_headers(headers) -> bool:
+    return all(k.lower() in _PROXY_ERROR_HEADERS
+               or (k.lower(), v.lower()) == ("vary", "accept-encoding")
+               for k, v in headers)
+
+
+async def _is_proxys_own(r: httpx.Response) -> bool:
+    """True when this error was written by Traefik, not by the app behind it.
+
+    Reads the body only once the status and headers already match, so an app's
+    response is never buffered to find out. HEAD has no body to compare.
+    """
+    if not _proxy_error_shape(r.status_code, r.headers.multi_items()):
+        return False
+    if r.request.method == "HEAD":
+        return True
+    try:
+        return await r.aread() == _PROXY_ERRORS[r.status_code]
+    except httpx.HTTPError:
+        return True                    # cut off mid-error: nothing to relay
 
 
 # Retried ONLY inside the wake loop, never on the first probe. A 500 is the most
@@ -469,13 +556,19 @@ def _wake_begin(aid: str) -> None:
     _waking[aid] = math.inf
 
 
-def _wake_end(aid: str) -> None:
+def _wake_end(aid: str, grace: bool = True) -> None:
+    """`grace=False` when it turned out there was nothing to wake: an always-on
+    app has no wake window, and leaving one open would have its next real 500
+    retried as if it were Traefik's."""
     n = _wakes_open.get(aid, 1) - 1
     if n > 0:
         _wakes_open[aid] = n
         return
     _wakes_open.pop(aid, None)
-    _waking[aid] = time.monotonic() + WAKE_GRACE
+    if grace:
+        _waking[aid] = time.monotonic() + WAKE_GRACE
+    else:
+        _waking.pop(aid, None)
 
 
 def _wake_window(aid: str) -> bool:
@@ -514,6 +607,12 @@ async def _proxy(request: Request, aid: str) -> Response:
     sent = await _send(request, aid)
     real = not sent or _is_down(sent[1]) or _is_gateway_error(sent[1])
     if not real and not _is_wake_transient(aid, sent[1].status_code):
+        if sent[1].status_code in _WAKE_TRANSIENT \
+                and request.method in _IDEMPOTENT \
+                and await _is_proxys_own(sent[1]):
+            # No wake to explain it, but the bytes are Traefik's: its service
+            # for this app is being rebuilt, which every deploy does (PIR-88).
+            return await _proxy_always_on(request, aid, t0, sent)
         return _stream(*sent)          # fast path: awake, nothing logged
     if not real:
         # Only the window brought us here: the app answered, so it is up and
@@ -522,20 +621,106 @@ async def _proxy(request: Request, aid: str) -> Response:
         # be what keeps it open, or one real wake would let an app that keeps
         # answering 500 have every one of them re-sent for the whole budget,
         # forever (PIR-56 review).
-        return await _proxy_wake(request, aid, t0, sent, wake=False)
-    _wake_begin(aid)
-    try:
         return await _proxy_wake(request, aid, t0, sent)
+    if not sent and request.method not in _IDEMPOTENT \
+            and getattr(request.state, "may_have_arrived", False) \
+            and await _wake(aid) is _Wake.NOT_ENROLLED:
+        return _unreachable(aid)       # may have been applied: not ours to repeat
+    _wake_begin(aid)
+    grace = True
+    try:
+        if sent:
+            t_wake = time.monotonic()
+            woke = await _wake(aid)
+            sablier = time.monotonic() - t_wake
+            if woke is _Wake.NOT_ENROLLED:
+                grace = False
+            else:
+                return await _proxy_wake(request, aid, t0, sent, woke, sablier)
+        else:
+            return await _proxy_wake(request, aid, t0, sent)
     finally:
-        _wake_end(aid)
+        _wake_end(aid, grace)
+    return await _proxy_always_on(request, aid, t0, sent)
+
+
+def _unreachable(aid: str) -> JSONResponse:
+    return JSONResponse({"error": "backend unreachable", "app": aid},
+                        status_code=502)
+
+
+async def _close(sent) -> None:
+    if sent:
+        await sent[1].aclose()
+        await sent[0].aclose()
+
+
+async def _proxy_always_on(request: Request, aid: str, t0: float,
+                           sent) -> Response:
+    """The slow path for an app there is nothing to wake: it does not sleep, so
+    either it is mid-deploy or the error is its own.
+
+    An error the app wrote is its answer and goes to the caller as it came,
+    first time. Only two things are retried, within GATEWAY_RETRY_BUDGET:
+
+    - our own loop guard (no backend router): the request came back to us
+      without reaching any app, so any method is safe to repeat;
+    - Traefik's own 500/502/504 (_is_proxys_own), for idempotent methods only. A
+      502 can be a connection cut mid-request, so a POST may already have been
+      applied and its error is passed on instead.
+
+    A dial Traefik gives up on takes 30s (its default dialTimeout) before we see
+    the 504, so that request is slow. It is still answered.
+    """
+    probe = time.monotonic() - t0
+    deadline = time.monotonic() + GATEWAY_RETRY_BUDGET
+    tries = 0
+    while True:
+        if sent:
+            down = _is_down(sent[1])
+            own = not down and await _is_proxys_own(sent[1])
+            retry = down or (own and request.method in _IDEMPOTENT)
+        else:
+            down = own = False
+            retry = request.method in _IDEMPOTENT \
+                or not getattr(request.state, "may_have_arrived", False)
+        if not retry or time.monotonic() >= deadline:
+            break
+        await _close(sent)
+        await asyncio.sleep(WAKE_RETRY_DELAY)
+        tries += 1
+        sent = await _send(request, aid)
+
+    status = sent[1].status_code if sent else None
+    # "always-on", never "wake": the wake lines are counted against the proxy
+    # log's 5xx (ARCHITECTURE §11) and nothing was woken here.
+    if not sent or down or own:
+        _log.warning("always-on %s: %s after %.2fs — probe %.2fs, %d retries",
+                     aid, "no route" if down else
+                     f"proxy answered {status}" if sent else "UNREACHABLE",
+                     time.monotonic() - t0, probe, tries)
+    elif tries:
+        _log.info("always-on %s: served %s in %.2fs — probe %.2fs, then %d "
+                  "retr%s", aid, status, time.monotonic() - t0, probe, tries,
+                  "y" if tries == 1 else "ies")
+    if not sent:
+        return _unreachable(aid)
+    if down:
+        # Our own marker reply, not the app's: do not relay it. This is the one
+        # case where "not running" is true.
+        await _close(sent)
+        return JSONResponse({"error": "backend is not running", "app": aid},
+                            status_code=502)
+    return _stream(*sent)
 
 
 async def _proxy_wake(request: Request, aid: str, t0: float, sent,
-                      wake: bool = True) -> Response:
-    """_proxy's slow path. With `wake`, the app's window is open and Sablier is
-    asked to start it; without, the probe was only the wake transient on an app
-    that is already up, so it is retried and nothing is started."""
-    probe = time.monotonic() - t0
+                      woke: _Wake | None = None,
+                      sablier: float = 0.0) -> Response:
+    """_proxy's slow path for an app that sleeps. `woke` is what Sablier said,
+    and `sablier` how long it took. None means it was not asked: the probe was
+    only the wake transient on an app that is already up, or never connected."""
+    probe = time.monotonic() - t0 - sablier
     # A bare gateway error might be a sleeping app OR an app that is genuinely
     # answering 502, and we cannot tell the two apart from the response. So give
     # it the shorter budget: a real wake resolves in well under a second once
@@ -544,20 +729,13 @@ async def _proxy_wake(request: Request, aid: str, t0: float, sent,
     budget = WAKE_RETRY_BUDGET if (sent and _is_down(sent[1])) \
         else GATEWAY_RETRY_BUDGET
 
-    sablier = 0.0
-    if sent:
-        await sent[1].aclose()
-        await sent[0].aclose()
-    if sent and wake:
-        t_wake = time.monotonic()
-        woke = await _wake(aid)
-        sablier = time.monotonic() - t_wake
-        if not woke:
-            _log.warning("wake %s: FAILED — probe %.2fs, sablier %.2fs, total "
-                         "%.2fs", aid, probe, sablier, time.monotonic() - t0)
-            return JSONResponse(
-                {"error": "backend is not running and could not be started",
-                 "app": aid}, status_code=502)
+    await _close(sent)
+    if woke is _Wake.FAILED:
+        _log.warning("wake %s: FAILED — probe %.2fs, sablier %.2fs, total "
+                     "%.2fs", aid, probe, sablier, time.monotonic() - t0)
+        return JSONResponse(
+            {"error": "backend is not running and could not be started",
+             "app": aid}, status_code=502)
 
     # Either the connection failed outright or we have just woken the app; give
     # Traefik a moment to pick the container up, then try again — polling at a
@@ -595,8 +773,7 @@ async def _proxy_wake(request: Request, aid: str, t0: float, sent,
     _log.warning("wake %s: UNREACHABLE after %.2fs — probe %.2fs, sablier "
                  "%.2fs, %d retries", aid, time.monotonic() - t0, probe,
                  sablier, tries)
-    return JSONResponse({"error": "backend unreachable", "app": aid},
-                        status_code=502)
+    return _unreachable(aid)
 
 
 # ---------------------------------------------------------------------------
@@ -778,26 +955,61 @@ async def _ws_open(scope, aid: str):
     real = refusal is None or _ws_is_down(refusal) \
         or _ws_is_gateway_error(refusal)
     if not real and not _is_wake_transient(aid, refusal[0]):
+        if refusal[0] in _WAKE_TRANSIENT and _ws_is_proxys_own(refusal):
+            return await _ws_open_always_on(scope, aid, t0, refusal)
         return None, refusal           # the backend answered; its answer stands
     if not real:
         # As in _proxy: the window got us here, so retry without asking Sablier
         # and without opening or extending the window.
-        return await _ws_open_wake(scope, aid, t0, refusal, wake=False)
-    _wake_begin(aid)
-    try:
         return await _ws_open_wake(scope, aid, t0, refusal)
+    _wake_begin(aid)
+    grace = True
+    try:
+        woke = await _wake(aid) if refusal is not None else None
+        if woke is not _Wake.NOT_ENROLLED:
+            return await _ws_open_wake(scope, aid, t0, refusal, woke)
+        grace = False
     finally:
-        _wake_end(aid)
+        _wake_end(aid, grace)
+    return await _ws_open_always_on(scope, aid, t0, refusal)
 
 
-async def _ws_open_wake(scope, aid: str, t0: float, refusal, wake: bool = True):
-    """_ws_open's slow path; `wake` as in _proxy_wake."""
+def _ws_is_proxys_own(refusal) -> bool:
+    """_is_proxys_own, for a refused handshake. _ws_dial has already dropped
+    Date and Content-Length, so at most Vary is left on Traefik's own."""
+    return refusal[0] in _PROXY_ERRORS and _only_proxy_headers(refusal[1]) \
+        and refusal[2] == _PROXY_ERRORS[refusal[0]]
+
+
+async def _ws_open_always_on(scope, aid: str, t0: float, refusal):
+    """_proxy_always_on, for an upgrade. A handshake is a GET, so it is always
+    safe to repeat; an app's own refusal still stands first time."""
+    deadline = time.monotonic() + GATEWAY_RETRY_BUDGET
+    tries = 0
+    while (refusal is None or _ws_is_down(refusal)
+           or _ws_is_proxys_own(refusal)) and time.monotonic() < deadline:
+        await asyncio.sleep(WAKE_RETRY_DELAY)
+        tries += 1
+        conn, refusal = await _ws_dial(scope)
+        if conn is not None:
+            _log.info("ws always-on %s: upgraded in %.2fs after %d retr%s", aid,
+                      time.monotonic() - t0, tries, "y" if tries == 1 else "ies")
+            return conn, None
+    if tries:
+        _log.warning("ws always-on %s: refused %s after %.2fs and %d retries",
+                     aid, refusal and refusal[0], time.monotonic() - t0, tries)
+    # Our own marker reply is not the app's to relay; (None, None) is a plain 502.
+    return None, None if refusal is None or _ws_is_down(refusal) else refusal
+
+
+async def _ws_open_wake(scope, aid: str, t0: float, refusal,
+                        woke: _Wake | None = None):
+    """_ws_open's slow path; `woke` as in _proxy_wake."""
     budget = WAKE_RETRY_BUDGET if _ws_is_down(refusal) else GATEWAY_RETRY_BUDGET
-    if refusal is not None and wake:
-        if not await _wake(aid):
-            _log.warning("ws wake %s: FAILED after %.2fs", aid,
-                         time.monotonic() - t0)
-            return None, None
+    if woke is _Wake.FAILED:
+        _log.warning("ws wake %s: FAILED after %.2fs", aid,
+                     time.monotonic() - t0)
+        return None, None
     deadline = time.monotonic() + budget
     tries = 0
     while time.monotonic() < deadline:

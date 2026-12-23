@@ -77,7 +77,73 @@ STATE = {"up": False, "wakes": 0, "sablier_ok": True, "seen_host": None,
          # the upgrade the backend last saw, and the handshake it arrived in
          "ws_host": None, "ws_auth": None, "ws_ua": None, "ws_raw": None,
          "ws_query": None, "ws_dupes": None, "ws_disconnect": None,
-         "ws_gateway": 0}
+         "ws_gateway": 0,
+         # PIR-88. `enrolled` False: Sablier has no group for the app. `script`
+         # is what the marker leg answers next, one entry per arrival:
+         # "t500"/"t502"/"t504" as Traefik writes them, "a500"/"a502" as an app
+         # does, "down" for no route, "cut" for a connection dropped after the
+         # request was read; "ok" or an empty list reaches the app.
+         "enrolled": True, "script": [], "sends": 0, "ws_script": []}
+
+# Traefik's own errors as captured from the v3.6.25 binary: Date, Content-Length,
+# the bare status text, and `Vary: Accept-Encoding` from the gzip middleware when
+# the caller accepts compression. Nothing else — in particular no Content-Type.
+# uvicorn's `server` header is turned off for the double, since real ones have none.
+BARE = {500: "Internal Server Error", 502: "Bad Gateway", 504: "Gateway Timeout"}
+
+
+class Bare:
+    """Answers scripted Traefik errors without uvicorn's own headers."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        marker = scope["type"] in ("http", "websocket") and any(
+            k == server.BACKEND_HEADER.encode() for k, _ in scope["headers"])
+        if not marker:
+            await self.app(scope, receive, send)
+            return
+        ws = scope["type"] == "websocket"
+        script = STATE["ws_script" if ws else "script"]
+        if not ws:
+            STATE["sends"] += 1
+        step = script.pop(0) if script else "ok"
+        if step == "ok":
+            await self.app(scope, receive, send)
+            return
+        await receive()
+        if step == "cut":
+            # Under ASGI, on purpose: raising would have uvicorn answer a 500.
+            receive.__self__.transport.abort()
+            return
+        kind, status = ("d", 503) if step == "down" else (step[0], int(step[1:]))
+        if kind == "d":
+            headers, body = [(server.DOWN_HEADER, "1")], b'{"error": "no route"}'
+        elif kind == "t":
+            body = BARE[status].encode()
+            headers = [("content-length", str(len(body)))]
+            if any(k == b"accept-encoding" and b"gzip" in v
+                   for k, v in scope["headers"]):
+                headers.append(("vary", "Accept-Encoding"))
+        else:
+            body = b'{"error":"upstream model said no","n":%d}' % status
+            headers = [("content-type", "application/json"), ("x-app", "mine"),
+                       ("content-length", str(len(body)))]
+        if ws and kind == "t":
+            # uvicorn labels a refused upgrade text/plain; Traefik does not
+            # (checked against the real binary), so write its bytes by hand.
+            t = receive.__self__.transport
+            t.write(b"HTTP/1.1 %d %s\r\nContent-Length: %d\r\n\r\n%s"
+                    % (status, body, len(body), body))
+            t.close()
+            return
+        if ws:
+            await deny(send, status, headers, body)
+            return
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(k.encode(), v.encode()) for k, v in headers]})
+        await send({"type": "http.response.body", "body": body})
 
 proxy = FastAPI()
 
@@ -254,6 +320,7 @@ async def deny(send, status, headers, body):
 
 
 proxy.add_middleware(ProxyWs)
+proxy.add_middleware(Bare)
 
 
 sablier = FastAPI()
@@ -267,6 +334,9 @@ async def blocking(group: str = "", names: str = "", session_duration: str = "",
     finds nothing, which is a 500 in practice."""
     STATE["wakes"] += 1
     STATE["asked_by"] = "group" if group else "names" if names else None
+    if group and not STATE["enrolled"]:
+        return JSONResponse({"title": "Group not found", "status": 404},
+                            status_code=404)
     if not group:
         return JSONResponse({"error": "no such instance"}, status_code=500)
     if not STATE["sablier_ok"]:
@@ -275,13 +345,14 @@ async def blocking(group: str = "", names: str = "", session_duration: str = "",
     return {"instances": [{"name": group, "status": "ready"}]}
 
 
-def serve(app, port):
-    cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+def serve(app, port, **kw):
+    cfg = uvicorn.Config(app, host="127.0.0.1", port=port,
+                         log_level="error", **kw)
     threading.Thread(target=uvicorn.Server(cfg).run, daemon=True).start()
 
 
 serve(server.app, WEB_PORT)
-serve(proxy, PROXY_PORT)
+serve(proxy, PROXY_PORT, server_header=False)
 serve(sablier, SABLIER_PORT)
 
 rogue = FastAPI()
@@ -536,6 +607,92 @@ async def main():
               r.status_code == 502, r.status_code)
         STATE["sablier_ok"] = True
 
+        print("\n[always-on app: errors during its own deploy (PIR-88)]")
+        # Straight at the static host: the outer fake-Traefik hop would add
+        # headers of its own to what the caller is asserted to receive.
+        web = f"http://127.0.0.1:{WEB_PORT}"
+
+        async def hit(method, script, path="/api/thing", **extra):
+            server._waking.clear()
+            STATE.update(up=True, script=list(script), sends=0, wakes=0)
+            return await c.request(method, web + path, headers={**H, **extra})
+
+        STATE["enrolled"] = False
+        for step in ("t500", "t502", "t504", "down"):
+            r = await hit("GET", [step, step])
+            check(f"GET: a transient {step} is retried and served",
+                  r.status_code == 200 and STATE["sends"] == 3,
+                  f"{r.status_code} sends={STATE['sends']}")
+        r = await hit("GET", ["t500"], **{"Accept-Encoding": "identity"})
+        check("GET: and without the gzip middleware's Vary on it",
+              r.status_code == 200 and STATE["sends"] == 2,
+              f"{r.status_code} sends={STATE['sends']}")
+        r = await hit("GET", ["cut"])
+        check("GET: a connection cut mid-request is retried",
+              r.status_code == 200, r.status_code)
+        r = await hit("HEAD", ["t500"])
+        check("HEAD: a transient 500 is retried", r.status_code == 200
+              and STATE["sends"] == 2, f"{r.status_code} {STATE['sends']}")
+        r = await hit("GET", ["t500", "a500"])
+        check("an app error behind the blip is passed on, not retried further",
+              r.status_code == 500 and STATE["sends"] == 2
+              and "upstream model" in r.text, f"{r.status_code} {STATE['sends']}")
+        r = await hit("GET", ["t502"] * 99)
+        check("a proxy error that outlasts the budget arrives as it is",
+              r.status_code == 502 and r.text == "Bad Gateway", r.text[:60])
+
+        print("\n[always-on app: its own errors are its answer]")
+        for method in ("GET", "POST"):
+            for status in (500, 502, 503, 504):
+                r = await hit(method, [f"a{status}"])
+                check(f"{method}: the app's own {status} arrives unchanged, first time",
+                      r.status_code == status and STATE["sends"] == 1
+                      and r.text == '{"error":"upstream model said no","n":%d}' % status
+                      and r.headers.get("x-app") == "mine",
+                      f"{r.status_code} sends={STATE['sends']} {r.text[:50]}")
+        await hit("GET", ["a502"])
+        check("asking Sablier about it leaves no wake window open",
+              not server._wake_window("demo"), dict(server._waking))
+        check("and only the group was asked for, not a made-up instance name",
+              STATE["wakes"] == 1 and STATE["asked_by"] == "group",
+              f"{STATE['wakes']} {STATE['asked_by']}")
+
+        print("\n[always-on app: a POST that may have arrived is sent once]")
+        for step, status in (("t500", 500), ("t502", 502), ("t504", 504),
+                             ("cut", 502)):
+            r = await hit("POST", [step])
+            check(f"POST: {step} is not re-sent",
+                  r.status_code == status and STATE["sends"] == 1,
+                  f"{r.status_code} sends={STATE['sends']}")
+        r = await hit("POST", ["down"])
+        check("POST: no route means it reached nobody, so it is re-sent",
+              r.status_code == 200 and STATE["sends"] == 2,
+              f"{r.status_code} sends={STATE['sends']}")
+        r = await hit("GET", ["down"] * 99)
+        check("no route for the whole budget is a plain 502, without our marker",
+              r.status_code == 502 and server.DOWN_HEADER not in r.headers
+              and "not running" in r.text, f"{r.status_code} {r.text[:60]}")
+
+        print("\n[Sablier failing is not the same as no such group]")
+        STATE["enrolled"] = True; STATE["sablier_ok"] = False
+        r = await hit("GET", ["a502"])
+        check("a real group that will not start still says so",
+              r.status_code == 502 and "could not be started" in r.text, r.text[:80])
+        STATE["sablier_ok"] = True
+        url, server.SABLIER_URL = server.SABLIER_URL, f"http://127.0.0.1:{free_port()}"
+        r = await hit("GET", ["a502"])
+        server.SABLIER_URL = url
+        check("and so does an unreachable Sablier",
+              r.status_code == 502 and "could not be started" in r.text, r.text[:80])
+
+        print("\n[a sleeping app is retried as before, whatever the method]")
+        for step in ("t502", "a502", "cut"):
+            r = await hit("POST", [step])
+            check(f"POST: {step} on an enrolled app is still re-sent",
+                  r.status_code == 200 and STATE["sends"] == 2,
+                  f"{r.status_code} sends={STATE['sends']}")
+        server._waking.clear(); STATE["script"] = []
+
         print("\n[a compressed backend response]")
         STATE["up"] = True
         r = await c.get(f"http://127.0.0.1:{WEB_PORT}/gzipped",
@@ -695,6 +852,29 @@ async def main():
             check("a 502 from the proxy is retried, not handed to the caller",
                   await c.recv() == "t:hi")
         STATE["ws_gateway"] = 0
+
+        print("\n[websocket: always-on app]")
+        STATE["enrolled"] = False
+        server._waking.clear()
+        for step in ("t500", "t502", "down"):
+            STATE["ws_script"] = [step, step]
+            async with ws_dial("/device/ws",
+                               additional_headers={"Authorization": "Bearer good"}) as c:
+                await c.send("hi")
+                check(f"a transient {step} is retried and upgraded",
+                      await c.recv() == "t:hi")
+        for step in ("a500", "a502"):
+            STATE["ws_script"] = [step, "ok"]
+            try:
+                async with ws_dial("/device/ws", additional_headers={
+                        "Authorization": "Bearer good"}):
+                    check(f"the app's own {step} stands", False, "connected")
+            except InvalidStatus as e:
+                check(f"the app's own {step} stands, first time",
+                      e.response.status_code == int(step[1:])
+                      and b"upstream model" in bytes(e.response.body or b"")
+                      and STATE["ws_script"] == ["ok"], e.response.status_code)
+        STATE["enrolled"] = True; STATE["ws_script"] = []
 
         print("\n[websocket: close code and reason are relayed]")
         STATE["up"] = True

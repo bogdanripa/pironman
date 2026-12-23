@@ -2261,21 +2261,47 @@ symptom and the platform's own status agreed with it.
   that rule the window keeps itself open: an app answering real `500`s every few
   seconds never leaves it after one wake, and every `500` is re-sent for the
   whole budget, `POST`s included.
-- **An always-on fronted app returns errors during its own deploy, and none of
-  them are the app's** (open, PIR-88). On 2026-12-22/23 `pistio` had 17
+- **An always-on fronted app returned errors during its own deploy, and none of
+  them were the app's** (PIR-88). On 2026-12-22/23 `pistio` had 17
   backend-router 5xx — `500` in ~0ms, `504` after 30s, a few `502` — every one
   with `OriginStatus 0` and every one between the start and finish of a `pistio`
   row in `application_deployment_queues`. The wake window above does not cover
-  them: it never opens for an app that does not sleep. **Signature:**
-  `OriginStatus 0` on an `http-0-*` router of an app with `sleep_when_idle =
-  false`; check the deploy table before blaming the app.
-- **`wake <id>: FAILED` for an always-on app means the app answered 502 itself, or
-  was mid-deploy** (open, PIR-88). The static host asks Sablier to wake any app
-  that returns 502/503/504; an unenrolled app has no group, so the wake fails and
-  the caller gets our `backend is not running and could not be started` in place
-  of the app's real response. `gepetel`, 2026-12-22T21:34Z: 12 such lines, all with
-  `OriginStatus 502` — it was up throughout. Sablier logs a matching `Group not
-  found` for each; that is this, not drift.
+  them: it never opens for an app that does not sleep. **What tells Traefik's
+  error from the app's is the bytes**: Traefik writes the bare status text with
+  only `Date`, `Content-Length` and (from the gzip middleware, when the caller
+  accepts compression) `Vary: Accept-Encoding` — and **no `Content-Type`**, which
+  every common framework sends. `_is_proxys_own` (`web/server.py`) keys on that.
+  It holds only for an app that does not sleep: the Sablier middleware wraps the
+  response and brings `Content-Type: text/plain; charset=utf-8` back (seen live
+  on `bt-gateway`, 2026-12-23), so do not test the shape on a sleeping app.
+  The `500` itself is a server with an **empty URL** — with
+  `allowEmptyServices=true` a container that has no IP yet still yields one —
+  and `url: ""` in a file provider reproduces it exactly, `OriginStatus 0` too.
+  A bare Node `res.end("Internal Server Error")` is byte-identical, so a match is
+  strong evidence, not proof: only idempotent methods are re-sent on it. **A
+  `POST` caught in a deploy therefore still gets Traefik's error**, on purpose.
+  If a Traefik upgrade changes those bytes, the retry silently stops; re-capture
+  them (any router whose server refuses connections, with and without
+  `Accept-Encoding: gzip`). **Signature of a remaining one:** `OriginStatus 0` on
+  an `http-0-*` router of an app with `sleep_when_idle = false`, and an
+  `always-on <id>: …` line in `web`'s log.
+- **A `504` in a deploy takes 30s because that is Traefik's default
+  `dialTimeout`** — it is dialling an address nothing answers on. The static host
+  retries it once it arrives (`GET`s only) but cannot make it arrive sooner. It
+  is a `serversTransport` setting: definable in the watched file-provider
+  directory and named by a label on each app, so no proxy restart. Measured on a
+  local v3.6.25: `dialTimeout: 2s` turned the 30.0s `504` into 2.0s. **Not done**,
+  because a label naming a transport Traefik has not loaded drops the router —
+  the app answers `404` until the file appears.
+- **`wake <id>: FAILED` used to be logged for an always-on app that answered 502
+  itself** (PIR-88). The static host asks Sablier about any 502/503/504; an
+  unenrolled app has no group, and that was read as a failed wake, so the caller
+  got our `backend is not running and could not be started` in place of the app's
+  real response (`gepetel`, 2026-12-22T21:34Z, 12 times while it was up). Sablier's
+  `404` for the group now means "does not sleep": the app's own error is passed on
+  first time, unchanged. The line now means a real group failed to start or
+  Sablier did not answer. Sablier still logs `Group not found` for each such
+  request; that is the question being asked, not drift.
 - **Stopped and deleted are different states, and the platform must never conflate
   them** — a slept container wakes, a deleted one can only be redeployed. Anything
   that answers "is this app OK" by looking at `docker ps` sees the same thing for
